@@ -1,19 +1,36 @@
-"""OpenAlex API search for academic papers — completely free, no API key."""
+"""Academic paper search: OpenAlex + Semantic Scholar, queried in parallel, merged and deduped.
+
+OpenAlex (474M works) is strong on journals; Semantic Scholar (~200M) adds SSRN/arXiv working papers,
+which is where most Google-Scholar-only finance results live. Both are free. Google Scholar itself has
+no API and blocks bots, so it is not used here."""
 
 import logging
 import math
 from datetime import datetime, timezone
 
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import requests
+
+from . import config
 
 logger = logging.getLogger("auto-research.papers")
 
 OPENALEX_BASE = "https://api.openalex.org"
 # Polite pool: include email for faster rate limits (optional)
 OPENALEX_HEADERS = {"User-Agent": "auto-research-mcp/0.2.0 (research tool)"}
+S2_BASE = "https://api.semanticscholar.org/graph/v1"
+S2_FIELDS = "title,authors,year,citationCount,externalIds,url,abstract,openAccessPdf,venue,publicationTypes"
+# Papers matching less than this share of the topic's meaningful words (title + abstract) are dropped.
+MIN_RELEVANCE = 0.4
+STOPWORDS = set("""a an the and or of in on for to with by from at as is are be was were vs versus how what why
+when which that this these those into over under about using use based via its it their our your do does
+can could should would will not no all any some more most than then also between within across""".split())
 
 
-def search_papers(query: str, limit: int = 10) -> dict:
+def _search_openalex(query: str, limit: int = 10) -> dict:
     """
     Search OpenAlex for academic papers on a topic.
 
@@ -52,22 +69,158 @@ def search_papers(query: str, limit: int = 10) -> dict:
             if paper:
                 papers.append(paper)
 
-        # Score and sort
         for p in papers:
-            p["score"] = _score_paper(p, query)
-
-        papers.sort(key=lambda x: x["score"], reverse=True)
-        papers = papers[:limit]
-
-        return {
-            "query": query,
-            "papers": papers,
-            "total_results": total,
-        }
+            p["source_db"] = "openalex"
+        return {"query": query, "papers": papers, "total_results": total}
 
     except Exception as e:
         logger.error(f"OpenAlex search failed: {e}")
         return {"query": query, "papers": [], "total_results": 0, "error": str(e)}
+
+
+def search_papers(query: str, limit: int = 10) -> dict:
+    """
+    Search OpenAlex and Semantic Scholar in parallel, merge duplicates, drop off-topic papers, score, rank.
+
+    Returns:
+        {
+            "query": str,
+            "papers": [{title, doi, url, authors, year, citations, abstract, open_access_url, score, source_db}],
+            "total_results": int,          # OpenAlex + Semantic Scholar hit counts
+            "sources_searched": {...},     # per-database status
+        }
+    """
+    with ThreadPoolExecutor(2) as ex:
+        fa = ex.submit(_search_openalex, query, limit)
+        fs = ex.submit(_search_semantic_scholar, query, limit)
+        oa, s2 = fa.result(), fs.result()
+    status = {
+        "openalex": oa.get("error") or f"{len(oa.get('papers', []))} papers",
+        "semantic_scholar": s2.get("error") or f"{len(s2.get('papers', []))} papers",
+    }
+    merged = _merge(oa.get("papers", []) + s2.get("papers", []))
+    kept = []
+    for p in merged:
+        p["relevance"] = round(_relevance(p, query), 2)
+        if p["relevance"] >= MIN_RELEVANCE:
+            p["score"] = _score_paper(p, query)
+            kept.append(p)
+    kept.sort(key=lambda x: x["score"], reverse=True)
+    out = {
+        "query": query,
+        "papers": kept[:limit],
+        "total_results": oa.get("total_results", 0) + s2.get("total_results", 0),
+        "sources_searched": status,
+        "dropped_off_topic": len(merged) - len(kept),
+    }
+    if not kept and oa.get("error") and s2.get("error"):
+        out["error"] = f"openalex: {oa['error']}; semantic_scholar: {s2['error']}"
+    return out
+
+
+def _search_semantic_scholar(query: str, limit: int = 10) -> dict:
+    """Semantic Scholar Graph API paper search (free; optional SEMANTIC_SCHOLAR_API_KEY raises the rate limit)."""
+    headers = {"User-Agent": OPENALEX_HEADERS["User-Agent"]}
+    if getattr(config, "SEMANTIC_SCHOLAR_API_KEY", ""):
+        headers["x-api-key"] = config.SEMANTIC_SCHOLAR_API_KEY
+    params = {"query": query, "limit": min(limit * 2, 50), "fields": S2_FIELDS}
+    last_err = ""
+    for attempt in range(4):
+        try:
+            resp = requests.get(f"{S2_BASE}/paper/search", params=params, headers=headers, timeout=20)
+            if resp.status_code == 429:  # shared unauthenticated pool is busy: back off and retry
+                last_err = "rate limited (429)"
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            papers = [p for p in (_parse_s2(w) for w in data.get("data") or []) if p]
+            return {"query": query, "papers": papers, "total_results": data.get("total", 0)}
+        except Exception as e:
+            last_err = str(e)
+            time.sleep(1.0)
+    logger.warning(f"Semantic Scholar search failed: {last_err}")
+    return {"query": query, "papers": [], "total_results": 0, "error": last_err}
+
+
+def _parse_s2(w: dict) -> dict | None:
+    title = (w.get("title") or "").strip()
+    if not title:
+        return None
+    ext = w.get("externalIds") or {}
+    doi = f"https://doi.org/{ext['DOI']}" if ext.get("DOI") else ""
+    oa_pdf = (w.get("openAccessPdf") or {}).get("url") or ""
+    arxiv = f"https://arxiv.org/pdf/{ext['ArXiv']}" if ext.get("ArXiv") else ""
+    oa_url = oa_pdf or arxiv
+    best_url = oa_url or doi or w.get("url") or ""
+    return {
+        "title": title,
+        "authors": [a.get("name", "") for a in (w.get("authors") or [])[:5] if a.get("name")],
+        "year": w.get("year"),
+        "citations": w.get("citationCount") or 0,
+        "doi": doi,
+        "url": best_url,
+        "open_access_url": oa_url or None,
+        "is_open_access": bool(oa_url),
+        "journal": w.get("venue") or "",
+        "abstract": (w.get("abstract") or "")[:500],
+        "source_type": "paper",
+        "source_db": "semantic_scholar",
+    }
+
+
+def _norm_title(t: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
+
+
+def _merge(papers: list[dict]) -> list[dict]:
+    """Dedupe across databases by DOI, else normalized title. Keep the richer record (more citations,
+    open-access URL, longer abstract) and mark papers found in both databases."""
+    by_key: dict[str, dict] = {}
+    for p in papers:
+        doi = (p.get("doi") or "").lower().replace("https://doi.org/", "")
+        key = f"doi:{doi}" if doi else f"t:{_norm_title(p.get('title', ''))}"
+        tkey = f"t:{_norm_title(p.get('title', ''))}"
+        existing = by_key.get(key) or by_key.get(tkey)
+        if not existing:
+            by_key[key] = p
+            by_key[tkey] = p
+            continue
+        if existing.get("source_db") != p.get("source_db"):
+            existing["source_db"] = "both"
+        existing["citations"] = max(existing.get("citations") or 0, p.get("citations") or 0)
+        if not existing.get("open_access_url") and p.get("open_access_url"):
+            existing["open_access_url"] = p["open_access_url"]
+            existing["is_open_access"] = True
+            existing["url"] = p["open_access_url"]
+        if len(p.get("abstract") or "") > len(existing.get("abstract") or ""):
+            existing["abstract"] = p["abstract"]
+        for f in ("doi", "journal", "year"):
+            if not existing.get(f) and p.get(f):
+                existing[f] = p[f]
+    seen, out = set(), []
+    for p in by_key.values():
+        if id(p) not in seen:
+            seen.add(id(p)); out.append(p)
+    return out
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if w not in STOPWORDS and len(w) > 1}
+
+
+def _relevance(paper: dict, query: str) -> float:
+    """Share of the query's meaningful words found in title + abstract (stopwords ignored, light stemming)."""
+    q = _words(query)
+    if not q:
+        return 0.5
+    text = _words(paper.get("title", "")) | _words(paper.get("abstract", ""))
+    stems = {w[:5] for w in text}
+    hits = sum(1 for w in q if w in text or w[:5] in stems)
+    score = hits / len(q)
+    if query.lower() in (paper.get("title") or "").lower():
+        score = min(1.0, score + 0.3)
+    return score
 
 
 def _parse_work(work: dict, query: str) -> dict | None:
@@ -166,20 +319,8 @@ def _score_paper(paper: dict, query: str) -> float:
     else:
         recency_score = 0.2
 
-    # Relevance score
-    query_words = set(query.lower().split())
-    title_words = set(paper.get("title", "").lower().split())
-    abstract_words = set(paper.get("abstract", "").lower().split())
-    all_text_words = title_words | abstract_words
-
-    if query_words:
-        matches = sum(1 for w in query_words if w in all_text_words)
-        relevance_score = matches / len(query_words)
-        # Bonus for exact phrase in title
-        if query.lower() in paper.get("title", "").lower():
-            relevance_score = min(1.0, relevance_score + 0.3)
-    else:
-        relevance_score = 0.5
+    # Relevance score (stopwords ignored, so "and"/"in" no longer count as matches)
+    relevance_score = _relevance(paper, query)
 
     # Open access bonus
     oa_score = 1.0 if paper.get("is_open_access") else 0.3

@@ -12,6 +12,8 @@ load_dotenv(PROJECT_DIR / ".env")
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "")
 PODCAST_INDEX_KEY = os.getenv("PODCAST_INDEX_KEY", "")
 PODCAST_INDEX_SECRET = os.getenv("PODCAST_INDEX_SECRET", "")
+# Optional: Semantic Scholar works without a key (shared, rate-limited pool); a free key gives a dedicated limit.
+SEMANTIC_SCHOLAR_API_KEY = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
 
 # ──── NotebookLM MCP shared paths ────
 NOTEBOOKLM_DATA_DIR = Path.home() / "Library" / "Application Support" / "notebooklm-mcp"

@@ -217,7 +217,7 @@ async def search_videos(query: str, limit: int = 10) -> str:
 
 @server.tool()
 async def search_papers(query: str, limit: int = 10) -> str:
-    """Search OpenAlex for academic papers on a topic. Returns scored results with citation counts, open access status, and credibility scores. Free, no API key needed, 474M+ papers."""
+    """Search OpenAlex + Semantic Scholar (in parallel, merged and deduped) for academic papers on a topic. Drops off-topic results, then returns scored papers with citation counts, open access status and which database found each (openalex, semantic_scholar, both). Free, no API key needed; covers journals plus SSRN/arXiv working papers."""
     if not query:
         return "Error: 'query' is required"
     try:
